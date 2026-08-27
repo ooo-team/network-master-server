@@ -20,15 +20,6 @@ func NewRoomManager() *RoomManager {
 	return rm
 }
 
-// getPeerIDs возвращает список ID пиров для логирования
-func getPeerIDs(peers map[string]*Peer) []string {
-	ids := make([]string, 0, len(peers))
-	for id := range peers {
-		ids = append(ids, id)
-	}
-	return ids
-}
-
 // CreateRoom создает новую комнату
 func (rm *RoomManager) CreateRoom(roomCode string) *Room {
 	log.Printf("🏗️  Creating new room: %s", roomCode)
@@ -36,8 +27,9 @@ func (rm *RoomManager) CreateRoom(roomCode string) *Room {
 	defer rm.mutex.Unlock()
 
 	room := &Room{
-		Code:  roomCode,
-		Peers: make(map[string]*Peer),
+		Code:      roomCode,
+		Peers:     make(map[string]*Peer),
+		PeerOrder: make([]string, 0),
 	}
 	rm.rooms[roomCode] = room
 	log.Printf("✅ Room %s created successfully", roomCode)
@@ -66,10 +58,14 @@ func (rm *RoomManager) AddPeerToRoom(roomCode string, peer *Peer) bool {
 	room.Mutex.Lock()
 	defer room.Mutex.Unlock()
 
+	_, alreadyInRoom := room.Peers[peer.ID]
 	peer.RoomCode = roomCode
 	room.Peers[peer.ID] = peer
+	if !alreadyInRoom {
+		room.PeerOrder = append(room.PeerOrder, peer.ID)
+	}
 	log.Printf("✅ Peer %s successfully joined room %s", peer.ID, roomCode)
-	log.Printf("📊 Room %s now has %d peers: %v", roomCode, len(room.Peers), getPeerIDs(room.Peers))
+	log.Printf("📊 Room %s now has %d peers: %v", roomCode, len(room.Peers), room.PeerOrder)
 	return true
 }
 
@@ -87,8 +83,14 @@ func (rm *RoomManager) RemovePeerFromRoom(roomCode string, peerID string) {
 	defer room.Mutex.Unlock()
 
 	delete(room.Peers, peerID)
+	for i, id := range room.PeerOrder {
+		if id == peerID {
+			room.PeerOrder = append(room.PeerOrder[:i], room.PeerOrder[i+1:]...)
+			break
+		}
+	}
 	log.Printf("✅ Peer %s removed from room %s", peerID, roomCode)
-	log.Printf("📊 Room %s now has %d peers: %v", roomCode, len(room.Peers), getPeerIDs(room.Peers))
+	log.Printf("📊 Room %s now has %d peers: %v", roomCode, len(room.Peers), room.PeerOrder)
 
 	// Если комната пустая, удаляем её
 	if len(room.Peers) == 0 {
@@ -143,10 +145,8 @@ func (rm *RoomManager) GetPeersInRoom(roomCode string) []string {
 	room.Mutex.RLock()
 	defer room.Mutex.RUnlock()
 
-	peerIDs := make([]string, 0, len(room.Peers))
-	for peerID := range room.Peers {
-		peerIDs = append(peerIDs, peerID)
-	}
+	peerIDs := make([]string, len(room.PeerOrder))
+	copy(peerIDs, room.PeerOrder)
 
 	log.Printf("📋 Room %s has %d peers: %v", roomCode, len(peerIDs), peerIDs)
 	return peerIDs

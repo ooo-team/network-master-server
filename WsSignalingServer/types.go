@@ -23,9 +23,12 @@ type SignalMessage struct {
 
 // Room представляет комнату с подключенными пирами
 type Room struct {
-	Code  string
+	Code string
 	Peers map[string]*Peer
-	Mutex sync.RWMutex
+	// PeerOrder хранит ID пиров в порядке присоединения — map не гарантирует
+	// порядок итерации, поэтому all_peers формируется из этого среза, а не из Peers.
+	PeerOrder []string
+	Mutex     sync.RWMutex
 }
 
 // Server представляет основной сервер
