@@ -1,10 +1,12 @@
 package main
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
+	"strings"
 
 	"github.com/gorilla/websocket"
 )
@@ -18,12 +20,16 @@ var upgrader = websocket.Upgrader{
 type SignalingServer struct {
 	peerManager *PeerManager
 	roomManager *RoomManager
+	adminUser   string
+	adminPass   string
 }
 
-func NewSignalingServer() *SignalingServer {
+func NewSignalingServer(adminUser, adminPass string) *SignalingServer {
 	return &SignalingServer{
 		peerManager: NewPeerManager(),
 		roomManager: NewRoomManager(),
+		adminUser:   adminUser,
+		adminPass:   adminPass,
 	}
 }
 
@@ -114,9 +120,81 @@ func (s *SignalingServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprint(w, `{"status":"ok"}`)
 }
 
+// checkAdminAuth возвращает true если запрос прошёл Basic Auth. Если админские
+// креды вообще не заданы в окружении, роут ведёт себя как несуществующий (404),
+// а не как "работающий с дефолтным паролем".
+func (s *SignalingServer) checkAdminAuth(w http.ResponseWriter, r *http.Request) bool {
+	if s.adminUser == "" || s.adminPass == "" {
+		http.NotFound(w, r)
+		return false
+	}
+	user, pass, ok := r.BasicAuth()
+	if !ok ||
+		subtle.ConstantTimeCompare([]byte(user), []byte(s.adminUser)) != 1 ||
+		subtle.ConstantTimeCompare([]byte(pass), []byte(s.adminPass)) != 1 {
+		w.Header().Set("WWW-Authenticate", `Basic realm="nms-admin"`)
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return false
+	}
+	return true
+}
+
+func writeAdminJSON(w http.ResponseWriter, v interface{}) {
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		log.Printf("error encoding admin response: %v", err)
+	}
+}
+
+// handleAdminRoomsCollection: GET выдаёт список комнат, DELETE сносит все разом.
+func (s *SignalingServer) handleAdminRoomsCollection(w http.ResponseWriter, r *http.Request) {
+	if !s.checkAdminAuth(w, r) {
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		writeAdminJSON(w, map[string]interface{}{"rooms": s.roomManager.ListRooms()})
+	case http.MethodDelete:
+		n := s.roomManager.DeleteAllRooms(s.peerManager)
+		log.Printf("🗑️  Admin: deleted all rooms (%d total)", n)
+		writeAdminJSON(w, map[string]interface{}{"deleted_rooms": n})
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+// handleAdminRoomByID: DELETE /admin/rooms/{roomCode} сносит одну конкретную комнату.
+func (s *SignalingServer) handleAdminRoomByID(w http.ResponseWriter, r *http.Request) {
+	if !s.checkAdminAuth(w, r) {
+		return
+	}
+	roomCode := strings.TrimPrefix(r.URL.Path, "/admin/rooms/")
+	if roomCode == "" {
+		s.handleAdminRoomsCollection(w, r)
+		return
+	}
+	if r.Method != http.MethodDelete {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.roomManager.DeleteRoom(roomCode, s.peerManager) {
+		http.Error(w, "room not found", http.StatusNotFound)
+		return
+	}
+	writeAdminJSON(w, map[string]interface{}{"deleted": true, "room": roomCode})
+}
+
 func (s *SignalingServer) Start(addr string) error {
 	http.HandleFunc("/ws", s.handleWebSocket)
 	http.HandleFunc("/health", s.handleHealth)
+
+	if s.adminUser != "" && s.adminPass != "" {
+		http.HandleFunc("/admin/rooms", s.handleAdminRoomsCollection)
+		http.HandleFunc("/admin/rooms/", s.handleAdminRoomByID)
+		log.Printf("admin room management enabled at /admin/rooms")
+	} else {
+		log.Printf("ADMIN_USER/ADMIN_PASSWORD not set — admin room management disabled")
+	}
 
 	log.Printf("signaling server listening on %s", addr)
 	return http.ListenAndServe(addr, nil)

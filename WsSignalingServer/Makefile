@@ -5,6 +5,10 @@ IMAGE_NAME = signaling-server
 CONTAINER_NAME = signaling-server
 TAG = latest
 PORT = 8080
+# Admin room-management API (GET/DELETE /admin/rooms) is disabled unless both are set.
+# Pass them as: make deploy ADMIN_USER=... ADMIN_PASSWORD=...  (or export in the shell first)
+ADMIN_USER ?=
+ADMIN_PASSWORD ?=
 
 # Default target
 .PHONY: help
@@ -33,6 +37,8 @@ run:
 	docker run -d \
 		--name $(CONTAINER_NAME) \
 		-p $(PORT):$(PORT) \
+		-e ADMIN_USER=$(ADMIN_USER) \
+		-e ADMIN_PASSWORD=$(ADMIN_PASSWORD) \
 		--restart unless-stopped \
 		$(IMAGE_NAME):$(TAG)
 	@echo "✅ Container started: $(CONTAINER_NAME)"

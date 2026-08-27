@@ -132,6 +132,65 @@ func (rm *RoomManager) BroadcastToRoom(roomCode string, message SignalMessage, e
 	log.Printf("📈 Broadcast completed: sent to %d/%d peers in room %s", sentCount, len(room.Peers), roomCode)
 }
 
+// ListRooms возвращает код каждой комнаты и количество пиров в ней
+func (rm *RoomManager) ListRooms() map[string]int {
+	rm.mutex.RLock()
+	defer rm.mutex.RUnlock()
+
+	result := make(map[string]int, len(rm.rooms))
+	for code, room := range rm.rooms {
+		room.Mutex.RLock()
+		result[code] = len(room.Peers)
+		room.Mutex.RUnlock()
+	}
+	return result
+}
+
+// DeleteRoom принудительно удаляет комнату и разрывает соединения всех её пиров
+// (в т.ч. "зависших" — с мёртвым соединением, которое сервер сам ещё не заметил).
+// pm нужен, чтобы закрыть Conn и убрать пиров из общего PeerManager, а не только из комнаты.
+func (rm *RoomManager) DeleteRoom(roomCode string, pm *PeerManager) bool {
+	rm.mutex.Lock()
+	room, exists := rm.rooms[roomCode]
+	if exists {
+		delete(rm.rooms, roomCode)
+	}
+	rm.mutex.Unlock()
+
+	if !exists {
+		return false
+	}
+
+	room.Mutex.RLock()
+	peerIDs := make([]string, 0, len(room.Peers))
+	for id := range room.Peers {
+		peerIDs = append(peerIDs, id)
+	}
+	room.Mutex.RUnlock()
+
+	for _, id := range peerIDs {
+		pm.RemovePeer(id) // закрывает Conn и убирает пира из PeerManager
+	}
+
+	log.Printf("🗑️  Admin: room %s force-deleted (%d peers disconnected)", roomCode, len(peerIDs))
+	return true
+}
+
+// DeleteAllRooms удаляет вообще все комнаты, возвращает сколько было удалено
+func (rm *RoomManager) DeleteAllRooms(pm *PeerManager) int {
+	rm.mutex.RLock()
+	codes := make([]string, 0, len(rm.rooms))
+	for code := range rm.rooms {
+		codes = append(codes, code)
+	}
+	rm.mutex.RUnlock()
+
+	for _, code := range codes {
+		rm.DeleteRoom(code, pm)
+	}
+	return len(codes)
+}
+
 // GetPeersInRoom возвращает список ID всех пиров в комнате
 func (rm *RoomManager) GetPeersInRoom(roomCode string) []string {
 	log.Printf("📋 RoomManager: Getting peers list for room %s", roomCode)

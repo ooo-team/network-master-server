@@ -7,7 +7,7 @@ import (
 
 func main() {
 	// Создаем signaling сервер
-	server := NewSignalingServer()
+	server := NewSignalingServer(os.Getenv("ADMIN_USER"), os.Getenv("ADMIN_PASSWORD"))
 
 	// Получаем адрес из переменной окружения или используем по умолчанию
 	addr := os.Getenv("SIGNALING_ADDR")
