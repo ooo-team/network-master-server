@@ -151,32 +151,3 @@ func (rm *RoomManager) GetPeersInRoom(roomCode string) []string {
 	log.Printf("📋 Room %s has %d peers: %v", roomCode, len(peerIDs), peerIDs)
 	return peerIDs
 }
-
-// SendToPeer отправляет сообщение конкретному пиру
-func (rm *RoomManager) SendToPeer(peerID string, message SignalMessage) bool {
-	log.Printf("🎯 RoomManager: Looking for peer %s to send message", peerID)
-
-	// Ищем пира во всех комнатах
-	rm.mutex.RLock()
-	defer rm.mutex.RUnlock()
-
-	log.Printf("🔍 Searching through %d rooms for peer %s", len(rm.rooms), peerID)
-	for roomCode, room := range rm.rooms {
-		log.Printf("🔍 Checking room %s for peer %s", roomCode, peerID)
-		room.Mutex.RLock()
-		if peer, exists := room.Peers[peerID]; exists {
-			room.Mutex.RUnlock()
-			log.Printf("✅ Found peer %s in room %s, sending message", peerID, roomCode)
-			if err := peer.Conn.WriteJSON(message); err != nil {
-				log.Printf("❌ Error sending message to peer %s: %v", peerID, err)
-				return false
-			}
-			log.Printf("✅ Successfully sent message to peer %s in room %s", peerID, roomCode)
-			return true
-		}
-		room.Mutex.RUnlock()
-		log.Printf("❌ Peer %s not found in room %s", peerID, roomCode)
-	}
-	log.Printf("❌ Peer %s not found in any room", peerID)
-	return false
-}
