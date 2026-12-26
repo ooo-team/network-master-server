@@ -1,12 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gorilla/websocket"
 )
@@ -25,9 +29,12 @@ type SignalingServer struct {
 }
 
 func NewSignalingServer(adminUser, adminPass string) *SignalingServer {
+	pm := NewPeerManager()
+	rm := NewRoomManager()
+	rm.peers = pm
 	return &SignalingServer{
-		peerManager: NewPeerManager(),
-		roomManager: NewRoomManager(),
+		peerManager: pm,
+		roomManager: rm,
 		adminUser:   adminUser,
 		adminPass:   adminPass,
 	}
@@ -36,83 +43,110 @@ func NewSignalingServer(adminUser, adminPass string) *SignalingServer {
 func (s *SignalingServer) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
-		log.Printf("WebSocket upgrade failed: %v", err)
+		log.Printf("websocket upgrade failed")
 		return
 	}
-	defer conn.Close()
 
-	peerID := r.URL.Query().Get("peer_id")
-	roomCode := r.URL.Query().Get("room")
+	q := r.URL.Query()
+	peerID := q.Get("peer_id")
+	roomCode := q.Get("room")
 	if peerID == "" || roomCode == "" {
-		log.Printf("missing peer_id or room query params from %s", r.RemoteAddr)
+		log.Printf("rejecting connection: missing peer_id or room")
+		conn.Close()
 		return
 	}
 
-	peer := &Peer{ID: peerID, Conn: conn}
-	s.peerManager.AddPeer(peer)
-	s.roomManager.AddPeerToRoom(roomCode, peer)
+	peer := NewPeer(peerID, conn, q.Get("relay") == "1")
+	defer peer.Close()
 
-	allPeers := s.roomManager.GetPeersInRoom(roomCode)
-	joinPayload, err := json.Marshal(map[string]interface{}{
-		"peer_id":   peerID,
-		"all_peers": allPeers,
-	})
-	if err != nil {
-		log.Printf("error marshaling peer_joined payload: %v", err)
+	if !s.peerManager.AddPeer(peer) {
+		log.Printf("rejecting connection: duplicate peer_id")
+		_ = conn.WriteControl(websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "duplicate peer_id"),
+			time.Now().Add(writeWait))
 		return
 	}
 
-	s.roomManager.BroadcastToRoom(roomCode, SignalMessage{
-		Type:    "peer_joined",
-		From:    peerID,
-		Payload: json.RawMessage(joinPayload),
-	}, "")
-
-	log.Printf("peer %s joined room %s (%d peers)", peerID, roomCode, len(allPeers))
+	conn.SetReadLimit(maxMessageSize)
+	go peer.writeLoop()
+	room := s.roomManager.JoinRoom(roomCode, peer)
 
 	for {
 		var msg SignalMessage
 		if err := conn.ReadJSON(&msg); err != nil {
-			log.Printf("peer %s disconnected: %v", peerID, err)
+			var ce *websocket.CloseError
+			if errors.As(err, &ce) {
+				log.Printf("peer disconnected (close code %d)", ce.Code)
+			} else {
+				log.Printf("peer disconnected (no close frame)")
+			}
 			break
 		}
-		s.handleMessage(peer, msg)
+		s.handleMessage(peer, room, msg)
 	}
 
-	s.peerManager.RemovePeer(peerID)
-	if peer.RoomCode != "" {
-		s.roomManager.RemovePeerFromRoom(peer.RoomCode, peerID)
-
-		leftPayload, _ := json.Marshal(map[string]string{"peer_id": peerID})
-		s.roomManager.BroadcastToRoom(peer.RoomCode, SignalMessage{
-			Type:    "peer_left",
-			From:    peerID,
-			Payload: json.RawMessage(leftPayload),
-		}, "")
-
-		log.Printf("peer %s left room %s", peerID, peer.RoomCode)
-	}
+	// LeaveRoom освобождает ID в PeerManager под room.Mutex до peer_left и
+	// удаления комнаты. RemovePeer ниже — идемпотентная страховка по identity
+	// (например, после админского удаления комнаты).
+	s.roomManager.LeaveRoom(peer)
+	s.peerManager.RemovePeer(peer)
 }
 
-func (s *SignalingServer) handleMessage(peer *Peer, msg SignalMessage) {
+const (
+	// maxRelayBytes — предельный размер декодированных игровых данных в relay.
+	maxRelayBytes = 1 << 20
+	// maxMessageSize — base64 от maxRelayBytes плюс запас на JSON-обёртку.
+	maxMessageSize = (maxRelayBytes+2)/3*4 + 64*1024
+)
+
+// handleMessage обрабатывает входящее сообщение. Поле from клиента игнорируется:
+// отправитель всегда определяется сокетом, адресат ищется только в его комнате.
+func (s *SignalingServer) handleMessage(peer *Peer, room *Room, msg SignalMessage) {
 	switch msg.Type {
 	case "offer", "answer", "ice_candidate":
-		if msg.To == "" {
-			log.Printf("empty 'to' field on %s message from %s", msg.Type, peer.ID)
+		if !room.ForwardSignal(peer, msg) {
+			log.Printf("dropped %s: target not in room", msg.Type)
+		}
+
+	case "rtc_ready", "relay_request":
+		if !room.HandleRouteSignal(peer, msg.Type, msg.To) {
+			log.Printf("ignored %s", msg.Type)
+		}
+
+	case "relay":
+		if !validRelayPayload(msg.Payload) {
+			log.Printf("dropped relay: invalid payload (%d bytes)", len(msg.Payload))
 			return
 		}
-		target := s.peerManager.GetPeer(msg.To)
-		if target == nil {
-			log.Printf("peer %s not found for %s from %s", msg.To, msg.Type, peer.ID)
-			return
-		}
-		if err := target.Conn.WriteJSON(msg); err != nil {
-			log.Printf("error forwarding %s to %s: %v", msg.Type, msg.To, err)
+		if !room.ForwardRelay(peer, msg.To, msg.Payload) {
+			log.Printf("dropped relay (%d bytes): relay route not agreed", len(msg.Payload))
 		}
 
 	default:
-		log.Printf("unknown message type %q from peer %s", msg.Type, peer.ID)
+		log.Printf("dropped message of unknown type (%d bytes)", len(msg.Type))
 	}
+}
+
+// validRelayPayload: payload — непустая JSON-строка (не null) с base64 (std) без
+// CR/LF, не больше maxRelayBytes после декодирования.
+func validRelayPayload(payload json.RawMessage) bool {
+	raw := bytes.TrimSpace(payload)
+	if len(raw) == 0 || raw[0] != '"' {
+		return false
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return false
+	}
+	// Декодер base64 молча пропускает \r и \n, поэтому их отсекаем явно.
+	if s == "" || strings.ContainsAny(s, "\r\n") {
+		return false
+	}
+	if base64.StdEncoding.DecodedLen(len(s)) > maxRelayBytes+2 {
+		return false
+	}
+	data, err := base64.StdEncoding.DecodeString(s)
+	return err == nil && len(data) <= maxRelayBytes
 }
 
 func (s *SignalingServer) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -142,7 +176,7 @@ func (s *SignalingServer) checkAdminAuth(w http.ResponseWriter, r *http.Request)
 func writeAdminJSON(w http.ResponseWriter, v interface{}) {
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(v); err != nil {
-		log.Printf("error encoding admin response: %v", err)
+		log.Printf("error encoding admin response")
 	}
 }
 
